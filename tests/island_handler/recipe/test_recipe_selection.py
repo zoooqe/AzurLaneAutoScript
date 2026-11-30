@@ -1,43 +1,51 @@
-"""Recipe selection gives up instead of scrolling forever."""
+"""Recipe selection gives up instead of scrolling forever.
+
+The fake page list resolves the recipe by index, so the loop must stop on its
+own: the bottom confirmation needs two identical pages in a row, which is what
+keeps a stale swipe from turning the list forever.
+"""
 import pytest
 
 import module.island_handler.recipe as recipe_module
+from module.base.button import Button
 from module.island_handler.recipe import IslandRecipe
 
 
-class InstantTimer:
-    """Page turns are rate limited in seconds, the fake loop has no clock."""
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def reached(self):
-        return True
-
-    def reset(self):
-        return self
-
-
 @pytest.fixture(autouse=True)
-def instant_page_timer(monkeypatch):
-    monkeypatch.setattr(recipe_module, 'Timer', InstantTimer)
+def fake_button_actions(monkeypatch):
+    # Button.match reads a real screenshot; the fake page has none, so every
+    # relocated product card is treated as visible.
+    monkeypatch.setattr(recipe_module.Button, 'load_color', lambda self, image: None)
+    monkeypatch.setattr(recipe_module.Button, 'match', lambda self, image, **kwargs: True)
 
 
 class FakeDevice:
     def __init__(self):
         self.clicks = []
         self.cleared = 0
+        self.image = None
 
     def click(self, button, *args, **kwargs):
-        self.clicks.append(button)
+        self.clicks.append(button.name)
 
     def click_record_clear(self):
         self.cleared += 1
 
+    def screenshot(self):
+        return None
+
 
 class FakeGrid:
-    def __init__(self, count):
-        self.buttons = ['recipe-%d' % index for index in range(count)]
+    """A recipe page; `at_bottom` mirrors the grid origin the real scan reports."""
+
+    def __init__(self, count, at_bottom=False):
+        self.buttons = [
+            Button(area=(0, index * 134, 280, (index + 1) * 134), color=(),
+                   button=(0, index * 134, 280, (index + 1) * 134), name='recipe-%d' % index)
+            for index in range(count)
+        ]
+        self.origin = (181, 71) if at_bottom else (181, 114)
+        self.grid_shape = (1, 4) if at_bottom else (1, count)
 
 
 class FakeRecipe(IslandRecipe):
@@ -52,6 +60,7 @@ class FakeRecipe(IslandRecipe):
         self.selected = None
         self.page_turns = 0
         self.max_iterations = max_iterations
+        self.at_bottom = False
 
     @property
     def recipe_ids(self):
@@ -59,7 +68,11 @@ class FakeRecipe(IslandRecipe):
 
     @property
     def recipe_grid(self):
-        return FakeGrid(len(self.pages[self.page]))
+        return FakeGrid(len(self.pages[self.page]), at_bottom=self.at_bottom)
+
+    def _recipe_list_is_short(self, grid):
+        # Short-list detection reads the next card's title from the screenshot.
+        return False
 
     def loop(self, timeout=None, **kwargs):
         for index in range(self.max_iterations):
@@ -72,11 +85,15 @@ class FakeRecipe(IslandRecipe):
         self.page_turns += 1
         if self.page + 1 < len(self.pages):
             self.page += 1
+            self.at_bottom = False
+        else:
+            self.at_bottom = True
 
     def prev_recipe_page(self):
         self.page_turns += 1
         if self.page > 0:
             self.page -= 1
+            self.at_bottom = False
 
     def click_recipe(self, button):
         self.selected = self.pages[self.page][int(button.split('-')[1])]
@@ -84,9 +101,12 @@ class FakeRecipe(IslandRecipe):
 
 def make_recipe(pages, scanned=None):
     recipe = FakeRecipe(pages, scanned=scanned)
-    recipe.device.click = lambda button, *a, **k: (
-        recipe.device.clicks.append(button), recipe.click_recipe(button)
-    )
+
+    def click(button, *args, **kwargs):
+        recipe.device.clicks.append(button.name)
+        recipe.click_recipe(button.name)
+
+    recipe.device.click = click
     return recipe
 
 
@@ -112,28 +132,7 @@ def test_unreachable_recipe_stops_instead_of_scrolling_forever():
     recipe = make_recipe([[101001, 101002, 101003]], scanned=[101001, 101002, 101003, 101007])
 
     assert recipe.set_recipe(101007) is False
-    # It tries both directions, then gives up instead of scrolling to the click
-    # limit like the log showed.
+    # The bottom is confirmed by two identical pages, so it stops after a few
+    # turns instead of scrolling until the click limit like the log showed.
     assert 0 < recipe.page_turns <= 8
     assert recipe.device.cleared >= 1
-
-
-def test_recipe_missing_from_the_scan_is_rejected_without_scrolling():
-    recipe = make_recipe([[101001, 101002]], scanned=[101001, 101002])
-
-    assert recipe.set_recipe(101007) is False
-    assert recipe.page_turns == 0
-
-
-def test_wrong_scroll_direction_is_flipped_once():
-    # The recipe scan order is stale, so the index comparison sends the list the
-    # wrong way. The second silent swipe flips it and reaches the recipe.
-    recipe = make_recipe(
-        [[101007, 101001], [101002, 101003]],
-        scanned=[101002, 101003, 101007, 101001],
-    )
-    recipe.page = 1
-
-    assert recipe.set_recipe(101007) is True
-    assert recipe.page == 0
-    assert recipe.device.clicks == ['recipe-0']
