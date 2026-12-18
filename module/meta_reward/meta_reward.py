@@ -1,8 +1,10 @@
 from module.base.timer import Timer
+from module.combat.assets import GET_SHIP, NEW_SHIP
 from module.combat.combat import Combat
 from module.logger import logger
 from module.meta_reward.assets import *
 from module.os_ash.assets import DOSSIER_LIST
+from module.statistics.mumu import save_mumu_screenshot
 from module.ui.page import page_meta
 from module.ui.ui import UI
 
@@ -87,6 +89,44 @@ class BeaconReward(Combat, UI):
         else:
             return False
 
+    def meta_sync_save_new_ship_screenshot(self):
+        """
+        Save a screenshot of the new META ship from sync reward.
+
+        Pages:
+            in: GET_SHIP with NEW_SHIP at the top-left
+        """
+        logger.info('New META ship obtained, save screenshot')
+        self.device.sleep(self.config.WAIT_BEFORE_SAVING_SCREEN_SHOT)
+        self.device.screenshot()
+        if not self.appear(NEW_SHIP):
+            logger.warning('NEW_SHIP marker disappeared while waiting for screenshot')
+        image = self.device.image
+        with self.stat.new(
+                genre='meta_sync', method='save', info='new_ship'
+        ) as record:
+            record.add(image)
+        save_mumu_screenshot(image)
+
+    def meta_sync_handle_get_ship(self):
+        """
+        Click GET_SHIP in meta sync reward, save screenshot if it is a new ship.
+
+        Returns:
+            bool: If handled.
+
+        Pages:
+            in: GET_SHIP
+        """
+        if self.appear(GET_SHIP, offset=(20, 20), interval=1):
+            if self.appear(NEW_SHIP):
+                logger.info('Get a new META ship')
+                self.meta_sync_save_new_ship_screenshot()
+                self.config.GET_SHIP_TRIGGERED = True
+            self.device.click(GET_SHIP)
+            return True
+        return False
+
     def meta_sync_receive(self, skip_first_screenshot=True):
         """
         Args:
@@ -135,7 +175,7 @@ class BeaconReward(Combat, UI):
             if self.handle_get_items():
                 received = True
                 continue
-            if self.handle_get_ship():
+            if self.meta_sync_handle_get_ship():
                 received = True
                 continue
             if self.appear(SYNC_REWARD_NOTICE, threshold=30, interval=3):
